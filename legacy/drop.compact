@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Midnight Station
+//
+// Midnight Station: Drop (legacy)
+//
+// LEGACY. This is the first version of the drop contract. It is published so that collections
+// deployed from it can be verified. New collections use src/drop.compact, which is this contract
+// with one addition: the mint price is split on chain between the collection and the platform.
+// Here the whole price goes to the collection's payout address.
+//
+// One contract is one NFT collection, sold through its own mint.
+//
+// TOKEN MODEL
+//   Every token id has its own native token type (colour):
+//     colour = tokenType(item_domain(token), this contract)
+//   and exactly one unit of it is ever minted. Holding that unit is owning the NFT.
+//   A collection is either PUBLIC (unshielded tokens: the holder is visible) or SHIELDED (shielded
+//   coins: holder and transfers are private). The kind is fixed at deployment.
+//
+// WALLET DISPLAY
+//   The first three ledger fields (the collection's name, a display record for each colour, and
+//   each colour's supply) follow the layout wallets read to display NFTs. The order of those three
+//   fields and the shape of Record must not change.
+//
+// MINT PHASES
+//   Allowlist: a Merkle tree of (key, allowance) leaves. An entry may mint `allowance` times, from
+//   wl_start until wl_end (0 = until the mint ends), at wl_price. An entry's key is
+//   allow_key(secret): the hash of a secret only its holder has. A mint proves knowledge of that
+//   secret without revealing it, and the item goes wherever the holder says, so the list itself
+//   may be public.
+//   Public: from pub_start, at pub_price. If the collection states how many mints its allowlist
+//   allows in total (wl_total), the public phase also opens as soon as that many allowlist mints
+//   have been made.
+//   Prices are paid unshielded, in `currency`, straight to `payout`: nothing is held. A price of 0
+//   moves nothing.
+//
+// BLIND MINT AND REVEAL
+//   The minter picks a token id, not a picture: until an item's record is written, its token shows
+//   `blank`, the same for every item. Which picture a token receives is drawn after its mint, and
+//   the record is then written with the REVEALER key: that key can write the record of a minted
+//   item, once, and nothing else. The owner key can write any record until the collection is
+//   frozen, so a wrong reveal can be corrected.
+//   A record written before its item is minted is visible to wallets that follow the collection:
+//   for a blind mint, never write one early.
+//
+// ROLES
+//   anyone    mint / mint_shielded in the public phase; mint_allow / mint_allow_shielded with an
+//             entry on the allowlist
+//   revealer  set_record of a minted item, once per item
+//   owner     set_record and update; proves knowledge of the secret behind `owner`
+//
+// There are four mint circuits, one per phase and kind. A single circuit covering both kinds would
+// be about twice the size to prove, and the proof is generated on the minter's device.
+pragma language_version >= 0.28.0;
+import CompactStandardLibrary;
+
+// ─── Types ───────────────────────────────────────────────────────────────────────────────────
+
+// Twelve values, read by position: name, symbol, decimals, description, image, media type, version.
+// An NFT states no decimals.
+export struct Record {
+  name: Bytes<32>,
+  symbol: Maybe<Bytes<10>>,
+  decimals: Maybe<Uint<8>>,
+  description: Maybe<Bytes<256>>,
+  image: Maybe<Bytes<256>>,
+  media_type: Maybe<Bytes<32>>,
+  version: Uint<16>
+}
+
+export struct Settings {
+  max_supply: Uint<32>,   // token ids are 0 .. max_supply-1; may only shrink
+  open: Boolean,          // false = nobody can mint, whatever the phases say
+  meta_hash: Bytes<32>,   // sha-256 of the collection file (the sealed file, until the reveal is complete)
+  meta_frozen: Boolean,   // one-way: once true the collection file and the records can never change
+  wl_root: Field,         // allowlist Merkle root; 0 = no allowlist phase
+  wl_start: Uint<64>,     // unix seconds
+  wl_end: Uint<64>,       // allowlist mints stop here; 0 = they run until the mint ends
+  wl_price: Uint<64>,
+  wl_total: Uint<32>,     // mints the list allows in total; 0 = not stated
+  pub_open: Boolean,      // false = no public phase
+  pub_start: Uint<64>,
+  pub_price: Uint<64>,
+  pub_limit: Uint<16>,    // public-phase mints per recipient (public collections only); 0 = unlimited
+  ends_at: Uint<64>,      // 0 = no end
+  payout: Bytes<32>       // unshielded address the prices are paid to
+}
+
+export struct WlStep {
+  sibling: Field,
+  node_is_right: Boolean  // true when the running node is the RIGHT child at this level
+}
+
+// ─── Ledger ──────────────────────────────────────────────────────────────────────────────────
+
+export sealed ledger name: Opaque<"string">;        // field 0
+export ledger records: Map<Bytes<32>, Record>;      // field 1: colour -> what a wallet shows
+export ledger supply: Map<Bytes<32>, Uint<64>>;     // field 2: colour -> 1, once minted
+
+export ledger owner: Bytes<32>;                     // owner_key(secret)
+export ledger revealer: Bytes<32>;                  // reveal_key(secret)
+export sealed ledger shielded: Boolean;
+export sealed ledger symbol: Bytes<10>;
+export sealed ledger blank: Record;                 // shown for an item until its record is written
+export sealed ledger currency: Bytes<32>;           // colour of the token the prices are paid in
+export ledger settings: Settings;
+export ledger uri: Opaque<"string">;                // where the collection file lives
+// One map of small counts. Every key is a hash under a domain of its own, never bytes a caller
+// chooses, so no key of one kind can be made to meet a key of another:
+//   allow_key(secret)      an allowlist entry -> its mints so far
+//   count_key(recipient)   a recipient's address -> its public-phase mints (public collections)
+//   a colour               -> 1 once the revealer has written its record
+export ledger counts: Map<Bytes<32>, Uint<16>>;
+export ledger wl_minted: Counter;                   // allowlist mints made so far
+export ledger minted: Counter;
+
+// ─── Pure helpers (also callable off chain from the compiled contract) ───────────────────────
+
+export pure circuit owner_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:owner:v1"), sk]);
+}
+
+export pure circuit reveal_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:reveal:v1"), sk]);
+}
+
+// The domain separator of an item: with this contract's address it gives the item's colour.
+export pure circuit item_domain(token: Uint<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:item:v1"), (token as Field) as Bytes<32>]);
+}
+
+// What the public-phase mints of a recipient are counted under. The address itself is never a
+// key: it is the caller's to choose, and could be chosen to be another entry's key or a colour.
+export pure circuit count_key(who: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:count:v1"), who]);
+}
+
+// What an allowlist names an entry by: the hash of the entry's secret.
+export pure circuit allow_key(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:allow:v1"), secret]);
+}
+
+// Allowlist tree: leaves are wl_leaf(allow_key(secret), allowance), nodes are wl_node(left, right),
+// depth 14. The allowance is part of the leaf, so a minter cannot claim a larger one.
+export pure circuit wl_leaf(who: Bytes<32>, allowance: Uint<16>): Field {
+  return transientHash<Vector<3, Field>>([1 as Field, degradeToTransient(who), allowance as Field]);
+}
+
+export pure circuit wl_node(l: Field, r: Field): Field {
+  return transientHash<Vector<3, Field>>([2 as Field, l, r]);
+}
+
+circuit wl_step(acc: Field, s: WlStep): Field {
+  return s.node_is_right ? wl_node(s.sibling, acc) : wl_node(acc, s.sibling);
+}
+
+export pure circuit wl_root_of(who: Bytes<32>, allowance: Uint<16>, path: Vector<14, WlStep>): Field {
+  return fold(wl_step, wl_leaf(who, allowance), path);
+}
+
+// ─── Internal helpers ────────────────────────────────────────────────────────────────────────
+
+circuit record_of(name_: Bytes<32>, description: Bytes<256>, image: Bytes<256>, media_type: Bytes<32>): Record {
+  return Record {
+    name: name_,
+    symbol: some<Bytes<10>>(symbol),
+    decimals: none<Uint<8>>(),
+    description: some<Bytes<256>>(description),
+    image: some<Bytes<256>>(image),
+    media_type: some<Bytes<32>>(media_type),
+    version: 1
+  };
+}
+
+circuit user(addr: Bytes<32>): Either<ContractAddress, UserAddress> {
+  return right<ContractAddress, UserAddress>(UserAddress { bytes: addr });
+}
+
+// The mint as a whole: switched on, and not past its end.
+circuit open_now(s: Settings): [] {
+  assert(s.open, "mint is closed");
+  if (s.ends_at != 0) {
+    assert(blockTimeLt(s.ends_at), "mint ended");
+  }
+}
+
+// The allowlist phase: from wl_start until wl_end (if set).
+circuit allow_window(s: Settings): [] {
+  assert(s.wl_root != (0 as Field), "no allowlist phase");
+  assert(blockTimeGte(s.wl_start), "not started");
+  if (s.wl_end != 0) {
+    assert(blockTimeLt(s.wl_end), "allowlist ended");
+  }
+}
+
+// The public phase: from pub_start, or sooner once every allowlist mint the list allows is made.
+circuit public_window(s: Settings): [] {
+  assert(s.pub_open, "no public phase");
+  if (!blockTimeGte(s.pub_start)) {
+    assert(s.wl_total != 0, "not started");
+    assert(!wl_minted.lessThan(s.wl_total as Uint<64>), "not started");
+  }
+}
+
+circuit bump(key: Bytes<32>, limit: Uint<16>): [] {
+  if (limit != 0) {
+    const n = counts.member(key) ? counts.lookup(key) : 0;
+    assert(n < limit, "mint limit reached");
+    counts.insert(key, (n + 1) as Uint<16>);
+  }
+}
+
+// The price goes from the minter straight to the payout address.
+circuit take(s: Settings, price: Uint<64>): [] {
+  if (price > 0) {
+    receiveUnshielded(currency, price as Uint<128>);
+    sendUnshielded(currency, price as Uint<128>, user(s.payout));
+  }
+}
+
+// Marks the token as minted and returns its domain separator.
+circuit claim(token: Uint<32>, s: Settings): Bytes<32> {
+  assert(token < s.max_supply, "no such token");
+  const d = item_domain(token);
+  const colour = tokenType(d, kernel.self());
+  assert(!supply.member(colour), "already minted");
+  supply.insert(colour, 1);
+  if (!records.member(colour)) {
+    records.insert(colour, blank);
+  }
+  minted.increment(1);
+  return d;
+}
+
+// One allowlist mint: the caller knows the secret of the entry (allow_key(secret), allowance) that
+// `path` leads to the list's root. The per-entry count is public, so an observer can tell WHICH
+// entry minted and how often (for a shielded collection, not to whom).
+circuit by_allowlist(s: Settings, secret: Bytes<32>, allowance: Uint<16>, path: Vector<14, WlStep>): [] {
+  open_now(s);
+  allow_window(s);
+  const who = allow_key(secret);
+  assert(disclose(wl_root_of(who, allowance, path)) == s.wl_root, "not on the allowlist");
+  const a = disclose(allowance);
+  assert(a != 0, "no allowance");
+  bump(disclose(who), a);
+  wl_minted.increment(1);
+  take(s, s.wl_price);
+}
+
+// ─── Constructor ─────────────────────────────────────────────────────────────────────────────
+// A drop is deployed with its mint switched off and no phase: the allowlist names this contract's
+// address, so the schedule is set afterwards, with update.
+
+constructor(name_: Opaque<"string">, symbol_: Bytes<10>, shielded_: Boolean, owner_: Bytes<32>,
+            revealer_: Bytes<32>, currency_: Bytes<32>, payout_: Bytes<32>, max_supply: Uint<32>,
+            meta_hash: Bytes<32>, uri_: Opaque<"string">,
+            blank_name: Bytes<32>, blank_description: Bytes<256>, blank_image: Bytes<256>,
+            blank_media_type: Bytes<32>) {
+  assert(owner_ != default<Bytes<32>>, "zero owner");
+  assert(max_supply > 0, "zero supply");
+  name = disclose(name_);
+  symbol = disclose(symbol_);
+  shielded = disclose(shielded_);
+  owner = disclose(owner_);
+  revealer = disclose(revealer_);
+  currency = disclose(currency_);
+  settings = Settings {
+    max_supply: disclose(max_supply),
+    open: false,
+    meta_hash: disclose(meta_hash),
+    meta_frozen: false,
+    wl_root: 0 as Field,
+    wl_start: 0,
+    wl_end: 0,
+    wl_price: 0,
+    wl_total: 0,
+    pub_open: false,
+    pub_start: 0,
+    pub_price: 0,
+    pub_limit: 0,
+    ends_at: 0,
+    payout: disclose(payout_)
+  };
+  uri = disclose(uri_);
+  blank = Record {
+    name: disclose(blank_name),
+    symbol: some<Bytes<10>>(disclose(symbol_)),
+    decimals: none<Uint<8>>(),
+    description: some<Bytes<256>>(disclose(blank_description)),
+    image: some<Bytes<256>>(disclose(blank_image)),
+    media_type: some<Bytes<32>>(disclose(blank_media_type)),
+    version: 1
+  };
+}
+
+// ─── Owner and revealer ──────────────────────────────────────────────────────────────────────
+
+// Writes the display record of one item. The owner may write any item's, minted or not, as often
+// as needed. The revealer may write a minted item's, once.
+export circuit set_record(sk: Bytes<32>, token: Uint<32>, name_: Bytes<32>, description: Bytes<256>,
+                          image: Bytes<256>, media_type: Bytes<32>): [] {
+  const s = settings;
+  assert(!s.meta_frozen, "collection is frozen");
+  const tok = disclose(token);
+  assert(tok < s.max_supply, "no such token");
+  const colour = tokenType(item_domain(tok), kernel.self());
+  if (!disclose(owner == owner_key(sk))) {
+    assert(disclose(revealer == reveal_key(sk)), "not allowed");
+    assert(supply.member(colour), "not minted");
+    assert(!counts.member(colour), "already revealed");
+    counts.insert(colour, 1);
+  }
+  records.insert(colour,
+    record_of(disclose(name_), disclose(description), disclose(image), disclose(media_type)));
+}
+
+// The owner's settings. Supply may only shrink; a frozen collection keeps its hash and stays
+// frozen. The pointer may always move (new host, new gateway): the hash is what pins the content.
+export circuit update(sk: Bytes<32>, new_owner: Bytes<32>, new_revealer: Bytes<32>, s_: Settings,
+                      uri_: Opaque<"string">): [] {
+  assert(owner == owner_key(sk), "not owner");
+  const s = settings;
+  const n = disclose(s_);
+  assert(disclose(new_owner) != default<Bytes<32>>, "zero owner");
+  assert(n.max_supply > 0, "zero supply");
+  assert(n.max_supply <= s.max_supply, "supply may only shrink");
+  assert(n.wl_end == 0 || n.wl_end > n.wl_start, "allowlist ends before it starts");
+  if (s.meta_frozen) {
+    assert(n.meta_hash == s.meta_hash, "collection is frozen");
+    assert(n.meta_frozen, "collection is frozen");
+  }
+  owner = disclose(new_owner);
+  revealer = disclose(new_revealer);
+  settings = n;
+  uri = disclose(uri_);
+}
+
+// ─── Mint: the public phase ──────────────────────────────────────────────────────────────────
+// The minter picks the token id. For a shielded collection the item is a new shielded coin for the
+// key `to`: pass a fresh random nonce, because a guessable one would let anyone test "was this
+// minted to key K?".
+
+export circuit mint(token: Uint<32>, to: Bytes<32>): [] {
+  assert(!shielded, "shielded collection");
+  const s = settings;
+  open_now(s);
+  public_window(s);
+  bump(count_key(disclose(to)), s.pub_limit);
+  take(s, s.pub_price);
+  mintUnshieldedToken(claim(disclose(token), s), 1, user(disclose(to)));
+}
+
+export circuit mint_shielded(token: Uint<32>, to: Bytes<32>, nonce: Bytes<32>): [] {
+  assert(shielded, "public collection");
+  const s = settings;
+  open_now(s);
+  public_window(s);
+  take(s, s.pub_price);
+  mintShieldedToken(claim(disclose(token), s), 1, disclose(nonce),
+    left<ZswapCoinPublicKey, ContractAddress>(ZswapCoinPublicKey { bytes: disclose(to) }));
+}
+
+// ─── Mint: the allowlist phase ───────────────────────────────────────────────────────────────
+
+export circuit mint_allow(token: Uint<32>, secret: Bytes<32>, to: Bytes<32>, allowance: Uint<16>,
+                          path: Vector<14, WlStep>): [] {
+  assert(!shielded, "shielded collection");
+  const s = settings;
+  by_allowlist(s, secret, allowance, path);
+  mintUnshieldedToken(claim(disclose(token), s), 1, user(disclose(to)));
+}
+
+export circuit mint_allow_shielded(token: Uint<32>, secret: Bytes<32>, to: Bytes<32>, nonce: Bytes<32>,
+                                   allowance: Uint<16>, path: Vector<14, WlStep>): [] {
+  assert(shielded, "public collection");
+  const s = settings;
+  by_allowlist(s, secret, allowance, path);
+  mintShieldedToken(claim(disclose(token), s), 1, disclose(nonce),
+    left<ZswapCoinPublicKey, ContractAddress>(ZswapCoinPublicKey { bytes: disclose(to) }));
+}

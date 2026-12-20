@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Midnight Station
+//
+// Midnight Station v1: Market
+//
+// A fixed-price market for NFTs that other contracts mint.
+//
+// WHAT IS TRADED
+//   An NFT is one unit of a native token type (colour) that a collection's own contract minted:
+//     colour = tokenType(domain, collection contract)
+//   (for a Midnight Station drop, domain = item_domain(token); see drop.compact).
+//   A listing names the collection contract and the domain; the market derives the colour itself,
+//   so a listing can only ever hold an item of the collection it names.
+//   Only collections on the market's own register can be listed. The register states whether a
+//   collection is PUBLIC (unshielded tokens) or SHIELDED (shielded coins), and what royalty a sale
+//   pays to whom. A contract cannot read another contract, so the register is kept by the admin.
+//
+// PAYMENT
+//   Prices are in the smallest unit of `currency`, an unshielded token (a dollar stablecoin with
+//   6 decimals), and are always paid unshielded. Nothing is held for anyone: every payment is
+//   split and paid out in the same transaction (seller, royalty, platform fee). Fee and royalty
+//   are fixed when an item is listed.
+//
+// SALE RECORD
+//   `sales` keeps, per item, the price of the last settled listing and how many were settled. It
+//   is a log of settlements, not a measure of market value: as on any open market, the two sides
+//   of a sale may be the same party. Indexers should treat it accordingly.
+//
+// ROLES
+//   anyone   list / list_shielded an item they hold; buy / buy_shielded a listed item; cancel a
+//            public listing that has expired
+//   seller   cancel / cancel_shielded: needs the listing's secret. The NFT can only ever go back
+//            to the destination fixed when it was listed, so a leaked secret cannot redirect it.
+//   admin    admin_set, set_collection, and cancel of any PUBLIC listing (the item goes to the
+//            address its seller fixed); proves knowledge of the secret behind `admin`.
+//            Fees are bounded by the hard caps below, whatever the admin sets. Taking a collection
+//            off the register stops new listings of it; what is listed can still be bought or
+//            cancelled. Pausing stops list and buy, never cancel.
+//
+// CONCURRENCY
+//   A call fails if state it read changed between building and landing. Each call reads the
+//   settings, one register entry and one listing, and writes only keys of its own item.
+pragma language_version >= 0.28.0;
+import CompactStandardLibrary;
+
+// ─── Hard caps (not changeable by anyone) ────────────────────────────────────────────────────
+
+// 250 = 2.5 % of a sale; 1000 = 10 % creator royalty.
+circuit max_sale_fee_bps(): Uint<16> { return 250; }
+circuit max_royalty_bps(): Uint<16> { return 1000; }
+
+// ─── Types ───────────────────────────────────────────────────────────────────────────────────
+
+export struct Collection {
+  shielded: Boolean,        // what kind of token the collection's contract mints
+  royalty_bps: Uint<16>,
+  payout: Bytes<32>,        // unshielded address the royalty is paid to
+  open: Boolean             // false = no new listings
+}
+
+export struct Listing {
+  collection: Bytes<32>,    // address of the contract that minted the item
+  domain: Bytes<32>,        // the item's domain separator in that contract
+  shielded: Boolean,
+  currency: Bytes<32>,
+  price: Uint<64>,          // what the buyer pays
+  fee: Uint<64>,            // platform share, fixed when listed
+  royalty: Uint<64>,        // creator share, fixed when listed
+  seller_payout: Bytes<32>, // unshielded address
+  royalty_payout: Bytes<32>,
+  return_to: Bytes<32>,     // public: seller's unshielded address. shielded: return_commit(key, secret)
+  cancel_hash: Bytes<32>,   // cancel_key(secret)
+  expires: Uint<64>         // 0 = never; an expired listing can no longer be bought
+}
+
+export struct Sale {
+  price: Uint<64>,
+  count: Uint<32>
+}
+
+// ─── Ledger ──────────────────────────────────────────────────────────────────────────────────
+
+export ledger admin: Bytes<32>;                 // admin_key(secret)
+export ledger platform_recipient: Bytes<32>;    // unshielded address for platform fees
+export ledger sale_fee_bps: Uint<16>;
+export ledger currency: Bytes<32>;              // colour of the token prices are paid in
+export ledger paused: Boolean;                  // stops list / buy; never cancel
+
+export ledger collections: Map<Bytes<32>, Collection>;                  // by collection contract address
+export ledger listings: Map<Bytes<32>, Listing>;                        // by the item's colour
+export ledger listed_coins: Map<Bytes<32>, QualifiedShieldedCoinInfo>;  // shielded escrow, by colour
+export ledger sales: Map<Bytes<32>, Sale>;                              // last sale per colour
+
+// ─── Pure helpers (also callable off chain from the compiled contract) ───────────────────────
+
+export pure circuit admin_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:admin:v1"), sk]);
+}
+
+export pure circuit cancel_key(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:cancel:v1"), secret]);
+}
+
+// A shielded listing does not store where a cancelled NFT goes back to: only this commitment.
+export pure circuit return_commit(coin_pk: Bytes<32>, secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "midnight-station:return:v1"), coin_pk, secret]);
+}
+
+// The domain separator of an item of a Midnight Station collection (the same formula as
+// item_domain in drop.compact).
+export pure circuit item_domain(token: Uint<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:item:v1"), (token as Field) as Bytes<32>]);
+}
+
+// The colour of an item: what a listing is filed under.
+export pure circuit item_colour(collection: Bytes<32>, domain: Bytes<32>): Bytes<32> {
+  return tokenType(domain, ContractAddress { bytes: collection });
+}
+
+// ─── Internal helpers ────────────────────────────────────────────────────────────────────────
+
+circuit user(addr: Bytes<32>): Either<ContractAddress, UserAddress> {
+  return right<ContractAddress, UserAddress>(UserAddress { bytes: addr });
+}
+
+circuit self_shielded(): Either<ZswapCoinPublicKey, ContractAddress> {
+  return right<ZswapCoinPublicKey, ContractAddress>(kernel.self());
+}
+
+circuit pay(amount: Uint<64>, to: Bytes<32>, cur: Bytes<32>): [] {
+  if (amount > 0) {
+    sendUnshielded(cur, amount as Uint<128>, user(to));
+  }
+}
+
+circuit assert_admin(sk: Bytes<32>): [] {
+  assert(admin == admin_key(sk), "not admin");
+}
+
+circuit record_sale(colour: Bytes<32>, price: Uint<64>): [] {
+  const n = sales.member(colour) ? sales.lookup(colour).count : 0;
+  sales.insert(colour, Sale { price: price, count: (n + 1) as Uint<32> });
+}
+
+circuit new_listing(cid: Bytes<32>, domain: Bytes<32>, c: Collection, price: Uint<64>, fee: Uint<64>,
+                    royalty: Uint<64>, seller_payout: Bytes<32>, return_to: Bytes<32>,
+                    cancel_hash: Bytes<32>, expires: Uint<64>): Listing {
+  assert(c.open, "collection is not open for listing");
+  assert(price > 0, "zero price");
+  assert(fee * 10000 >= price * sale_fee_bps, "fee too low");
+  assert(royalty * 10000 >= price * c.royalty_bps, "royalty too low");
+  assert(fee + royalty <= price, "fees exceed price");
+  if (expires != 0) {
+    assert(blockTimeLt(expires), "already expired");
+  }
+  return Listing {
+    collection: cid,
+    domain: domain,
+    shielded: c.shielded,
+    currency: currency,
+    price: price,
+    fee: fee,
+    royalty: royalty,
+    seller_payout: seller_payout,
+    royalty_payout: c.payout,
+    return_to: return_to,
+    cancel_hash: cancel_hash,
+    expires: expires
+  };
+}
+
+circuit settle_sale(colour: Bytes<32>, l: Listing): [] {
+  if (l.expires != 0) {
+    assert(blockTimeLt(l.expires), "listing expired");
+  }
+  receiveUnshielded(l.currency, l.price as Uint<128>);
+  pay(l.fee, platform_recipient, l.currency);
+  pay(l.royalty, l.royalty_payout, l.currency);
+  pay((l.price - l.fee - l.royalty) as Uint<64>, l.seller_payout, l.currency);
+  record_sale(colour, l.price);
+}
+
+// ─── Constructor ─────────────────────────────────────────────────────────────────────────────
+
+constructor(admin_: Bytes<32>, platform_recipient_: Bytes<32>, currency_: Bytes<32>, sale_fee_bps_: Uint<16>) {
+  assert(admin_ != default<Bytes<32>>, "zero admin");
+  assert(sale_fee_bps_ <= max_sale_fee_bps(), "sale fee above cap");
+  admin = disclose(admin_);
+  platform_recipient = disclose(platform_recipient_);
+  currency = disclose(currency_);
+  sale_fee_bps = disclose(sale_fee_bps_);
+  paused = false;
+}
+
+// ─── Admin ───────────────────────────────────────────────────────────────────────────────────
+
+// Listings keep the currency, fee and royalty they were made with: a change here is for new ones.
+export circuit admin_set(sk: Bytes<32>, new_admin: Bytes<32>, platform_recipient_: Bytes<32>,
+                         sale_fee_bps_: Uint<16>, currency_: Bytes<32>, paused_: Boolean): [] {
+  assert_admin(sk);
+  assert(new_admin != default<Bytes<32>>, "zero admin");
+  assert(sale_fee_bps_ <= max_sale_fee_bps(), "sale fee above cap");
+  admin = disclose(new_admin);
+  platform_recipient = disclose(platform_recipient_);
+  sale_fee_bps = disclose(sale_fee_bps_);
+  currency = disclose(currency_);
+  paused = disclose(paused_);
+}
+
+// Puts a collection on the register, or changes its entry. `shielded` is fixed by the first
+// entry: a collection's tokens can never change pools, and listings rely on it.
+export circuit set_collection(sk: Bytes<32>, collection: Bytes<32>, shielded: Boolean,
+                              royalty_bps: Uint<16>, payout: Bytes<32>, open: Boolean): [] {
+  assert_admin(sk);
+  const cid = disclose(collection);
+  assert(disclose(royalty_bps) <= max_royalty_bps(), "royalty above cap");
+  if (collections.member(cid)) {
+    assert(collections.lookup(cid).shielded == disclose(shielded), "a collection's kind is permanent");
+  }
+  collections.insert(cid, Collection {
+    shielded: disclose(shielded),
+    royalty_bps: disclose(royalty_bps),
+    payout: disclose(payout),
+    open: disclose(open)
+  });
+}
+
+// ─── Public collections ──────────────────────────────────────────────────────────────────────
+
+export circuit list(collection: Bytes<32>, domain: Bytes<32>, price: Uint<64>, fee: Uint<64>,
+                    royalty: Uint<64>, seller_payout: Bytes<32>, return_to: Bytes<32>,
+                    cancel_hash: Bytes<32>, expires: Uint<64>): [] {
+  assert(!paused, "paused");
+  const cid = disclose(collection);
+  const dom = disclose(domain);
+  const c = collections.lookup(cid);
+  assert(!c.shielded, "shielded collection");
+  const colour = item_colour(cid, dom);
+  assert(!listings.member(colour), "already listed");
+  receiveUnshielded(colour, 1);
+  listings.insert(colour, new_listing(cid, dom, c, disclose(price), disclose(fee), disclose(royalty),
+    disclose(seller_payout), disclose(return_to), disclose(cancel_hash), disclose(expires)));
+}
+
+export circuit buy(colour_: Bytes<32>, to: Bytes<32>): [] {
+  assert(!paused, "paused");
+  const colour = disclose(colour_);
+  const l = listings.lookup(colour);
+  assert(!l.shielded, "shielded listing");
+  settle_sale(colour, l);
+  sendUnshielded(colour, 1, user(disclose(to)));
+  listings.remove(colour);
+}
+
+// The seller cancels with the listing secret at any time. Once a listing has expired, anyone may
+// call this (the secret is then ignored). The admin secret opens any listing. Whichever it is,
+// the NFT goes to the address the seller fixed when listing.
+export circuit cancel(colour_: Bytes<32>, secret: Bytes<32>): [] {
+  const colour = disclose(colour_);
+  const l = listings.lookup(colour);
+  assert(!l.shielded, "shielded listing");
+  const expired = l.expires != 0 && blockTimeGte(l.expires);
+  const by_seller = disclose(cancel_key(secret) == l.cancel_hash);
+  const by_admin = disclose(admin_key(secret) == admin);
+  assert(expired || by_seller || by_admin, "wrong secret");
+  sendUnshielded(colour, 1, user(l.return_to));
+  listings.remove(colour);
+}
+
+// ─── Shielded collections ────────────────────────────────────────────────────────────────────
+// The NFT sits in the contract as a shielded coin while listed. The seller's shielded address is
+// never stored: the coin arrives as a fresh output, and the return destination is kept only as a
+// commitment. The coin key that a purchase or a cancel sends the item to is not written to the
+// chain either. As with every coin a contract sends on, someone who already knows a coin key can
+// test whether an item was sent to it.
+
+export circuit list_shielded(collection: Bytes<32>, domain: Bytes<32>, coin: ShieldedCoinInfo,
+                             price: Uint<64>, fee: Uint<64>, royalty: Uint<64>, seller_payout: Bytes<32>,
+                             return_commitment: Bytes<32>, expires: Uint<64>): [] {
+  assert(!paused, "paused");
+  const cid = disclose(collection);
+  const dom = disclose(domain);
+  const c = collections.lookup(cid);
+  assert(c.shielded, "public collection");
+  const colour = item_colour(cid, dom);
+  assert(!listings.member(colour), "already listed");
+  const k = disclose(coin);
+  assert(k.color == colour, "wrong coin");
+  assert(k.value == 1, "wrong coin value");
+  receiveShielded(k);
+  listed_coins.insertCoin(colour, k, self_shielded());
+  listings.insert(colour, new_listing(cid, dom, c, disclose(price), disclose(fee), disclose(royalty),
+    disclose(seller_payout), disclose(return_commitment), default<Bytes<32>>, disclose(expires)));
+}
+
+export circuit buy_shielded(colour_: Bytes<32>, to: ZswapCoinPublicKey): [] {
+  assert(!paused, "paused");
+  const colour = disclose(colour_);
+  const l = listings.lookup(colour);
+  assert(l.shielded, "public listing");
+  settle_sale(colour, l);
+  sendShielded(listed_coins.lookup(colour), left<ZswapCoinPublicKey, ContractAddress>(disclose(to)), 1);
+  listed_coins.remove(colour);
+  listings.remove(colour);
+}
+
+export circuit cancel_shielded(colour_: Bytes<32>, to: ZswapCoinPublicKey, secret: Bytes<32>): [] {
+  const colour = disclose(colour_);
+  const l = listings.lookup(colour);
+  assert(l.shielded, "public listing");
+  assert(disclose(return_commit(to.bytes, secret)) == l.return_to, "wrong destination or secret");
+  sendShielded(listed_coins.lookup(colour), left<ZswapCoinPublicKey, ContractAddress>(disclose(to)), 1);
+  listed_coins.remove(colour);
+  listings.remove(colour);
+}

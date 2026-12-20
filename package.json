@@ -1,0 +1,19 @@
+{
+  "name": "midnight-station-v1-contracts",
+  "version": "1.0.0",
+  "description": "Midnight Station v1 smart contracts: NFT drop, market and staking, written in Compact for the Midnight network",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile": "node scripts/compile.mjs",
+    "build": "node scripts/compile.mjs --zk",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.21.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

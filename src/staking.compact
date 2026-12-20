@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Midnight Station
+//
+// Midnight Station v1: Staking
+//
+// The items of ONE collection are staked here, unstaked and staked again, as often as their
+// holders like. The chain shows which item is staked, by which address, and since when. That is
+// all this contract does: it holds no money and promises no reward.
+//
+// WHAT IS STAKED, AND WHAT THE CHAIN SHOWS
+//   The collection is a Midnight Station drop with SHIELDED items (see drop.compact): item `token`
+//   is one unit of the colour tokenType(item_domain(token), collection contract), and nobody can
+//   see who holds it. A holder stakes:
+//     `stake`    the item's coin goes into this contract and stays. `staked` records the unshielded
+//                address the holder names (`by`) and a moment (`since`), and the holder's wallet
+//                receives a TICKET for the item: one shielded coin that this contract mints.
+//     `unstake`  from that moment on: the ticket comes in, the contract sends the item to the coin
+//                key the caller names, and the item's entry in `staked` is removed.
+//   After that the item can be staked again, by whoever holds it then.
+//   `staked` is the list of what is staked now, with the address and the moment of each stake.
+//   `first` keeps, for every item that was ever staked, the address and the moment of its first
+//   stake, permanently.
+//
+// REWARDS ARE NOT IN THIS CONTRACT
+//   The contract has no balance, no closing time and no admin. What a staker is sent, and when,
+//   is decided off chain by whoever runs the collection, from what this contract shows.
+//   One reward has an entry point here so that the chain itself keeps its books: `reward` pays
+//   `first_reward` of `currency` to the address that FIRST staked an item, once per item. The
+//   money is the caller's: it comes in and goes out in the same call, and none of it rests here.
+//   Anyone may call it, and all it can do is pay that address that sum, once.
+//
+// WHY THE ITEM RESTS HERE (and is not returned in the same call)
+//   Only a holder can pay an item's coin in: a transaction that sends one unit of that colour to
+//   this contract must take it from somewhere. But a coin that a transaction creates can be spent
+//   again inside the same transaction (the ledger calls it a transient). If this contract handed
+//   the item back in the transaction that paid it in, the coin handed back could itself fund the
+//   coin paid in, and a wallet that never held the item would be recorded as its staker.
+//   So the two steps of one stake can never share a transaction, or a block. `stake` passes only
+//   in a block BEFORE the moment `since`; `unstake` passes only in a block that is NOT before it.
+//   Both ask the same question of the block's clock, with the same number, and need opposite
+//   answers.
+//
+// WHY A TICKET, AND WHY EVERY STAKE HAS ITS OWN
+//   An item that anyone could send back to its holder's key could be sent back badly: a coin
+//   reaches a wallet's view only through a note encrypted to that wallet, and whoever builds the
+//   transaction writes the note. With a ticket, only the wallet that staked can unstake, it writes
+//   its own note, and nothing about its key is stored here. A ticket lives in the wallet like any
+//   coin and is restored with the wallet's recovery phrase. Whoever holds the ticket receives the
+//   item: a ticket is a bearer coin. It is consumed by `unstake`.
+//   Because an item can be staked again, the ticket's colour belongs to ONE stake: it is derived
+//   from the item's colour AND the stake's moment (ticket_domain). If it belonged to the item
+//   alone, an unstake and a new stake of somebody's item could be combined in one transaction by
+//   a wallet that holds nothing: the ticket the new stake mints is a transient too, and would fund
+//   the ticket the unstake asks for. With a colour per stake that cannot happen: an unstake asks
+//   for the ticket of the stake that is here, a stake passes only when no stake is here, and the
+//   moments of two stakes of one item are never the same (the second passes only in a block
+//   before its moment, and after a block that was not before the first's).
+//
+// AN ITEM IS NEVER KEPT
+//   `unstake` asks for the moment and the ticket, and nothing else. A holder cannot name a moment
+//   more than `max_rest` seconds ahead. Nobody else has a way to an item through these circuits.
+//   (A contract deployed with a contract maintenance authority can have its circuits replaced by
+//   the holder of that authority, and a replaced circuit can do anything with what the contract
+//   holds. Whether a deployment has such an authority is visible on chain.)
+//
+// WHAT IS PUBLIC
+//   Which item is staked, the address its staker named, and since when; that it was unstaked, and
+//   when; the address and the moment of every item's first stake; that an item's first-stake
+//   reward was paid, when and to which address (the currency is an unshielded token).
+//   Not public: the coin keys the ticket and the item go to. (As with every coin a contract sends
+//   on, someone who already knows a coin key can test whether an item was sent to it.)
+//   `since` is the moment the holder named, at most `max_rest` seconds after the block the stake
+//   landed in: an item is never shown as staked for longer than it was.
+//
+// ROLES
+//   anyone   stake an item they hold; unstake the item they hold the ticket of; pay an item's
+//            first-stake reward, with their own money, to the address that first staked it.
+//   There is no admin and no secret: nothing here can be opened, closed, paused or withdrawn.
+//
+// CONCURRENCY
+//   A call fails if state it read changed between building and landing. Every call reads and
+//   writes the entries of its own item only, so holders of different items never block each
+//   other. If two payments of one item's reward are built at the same time, one lands.
+pragma language_version >= 0.28.0;
+import CompactStandardLibrary;
+
+// ─── Ledger ──────────────────────────────────────────────────────────────────────────────────
+
+export struct Stake {
+  by: Bytes<32>;     // the unshielded address the staker named
+  since: Uint<64>;   // unix seconds: the stake landed before it, and the item can leave from it
+}
+
+export sealed ledger collection: Bytes<32>;     // address of the contract that minted the items
+export sealed ledger supply: Uint<32>;          // items are token ids 0 .. supply-1
+export sealed ledger max_rest: Uint<64>;        // seconds: the furthest ahead a stake's moment can be named
+export sealed ledger currency: Bytes<32>;       // colour of the unshielded token `reward` pays in
+export sealed ledger first_reward: Uint<64>;    // what `reward` pays, in that token's smallest unit
+
+// The items that are staked now, by colour ...
+export ledger staked: Map<Bytes<32>, Stake>;
+// ... and their coins.
+export ledger staked_coins: Map<Bytes<32>, QualifiedShieldedCoinInfo>;
+// Every item that was ever staked, by colour: its FIRST stake. Only grows.
+export ledger first: Map<Bytes<32>, Stake>;
+// Colours of the items whose first-stake reward has been paid. Only grows.
+export ledger rewarded: Set<Bytes<32>>;
+
+// ─── Pure helpers (also callable off chain from the compiled contract) ───────────────────────
+
+// The domain separator of an item of a Midnight Station collection (the same formula as
+// item_domain in drop.compact and market.compact).
+export pure circuit item_domain(token: Uint<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "midnight-station:item:v1"), (token as Field) as Bytes<32>]);
+}
+
+// The colour of item `token` of collection `collection_`: what `staked` is filed under, and what
+// a wallet holds.
+export pure circuit item_colour(collection_: Bytes<32>, token: Uint<32>): Bytes<32> {
+  return tokenType(item_domain(token), ContractAddress { bytes: collection_ });
+}
+
+// The domain separator of the ticket of ONE stake: the item's colour and the stake's moment.
+export pure circuit ticket_domain(colour: Bytes<32>, since: Uint<64>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "midnight-station:ticket:v1"), colour, (since as Field) as Bytes<32>]);
+}
+
+// The colour of the ticket that the staking contract at `staking` gives for the stake of the item
+// of colour `colour` whose moment is `since`: what a wallet holds while its item is staked.
+export pure circuit ticket_colour(staking: Bytes<32>, colour: Bytes<32>, since: Uint<64>): Bytes<32> {
+  return tokenType(ticket_domain(colour, since), ContractAddress { bytes: staking });
+}
+
+// ─── Internal helpers ────────────────────────────────────────────────────────────────────────
+
+circuit user(addr: Bytes<32>): Either<ContractAddress, UserAddress> {
+  return right<ContractAddress, UserAddress>(UserAddress { bytes: addr });
+}
+
+circuit self_shielded(): Either<ZswapCoinPublicKey, ContractAddress> {
+  return right<ZswapCoinPublicKey, ContractAddress>(kernel.self());
+}
+
+// ─── Constructor ─────────────────────────────────────────────────────────────────────────────
+
+constructor(collection_: Bytes<32>, supply_: Uint<32>, max_rest_: Uint<64>,
+            currency_: Bytes<32>, first_reward_: Uint<64>) {
+  assert(collection_ != default<Bytes<32>>, "zero collection");
+  assert(supply_ > 0, "zero supply");
+  assert(max_rest_ > 0, "zero rest");
+  // The all-zero colour is NIGHT, which a contract cannot be paid in: `reward` could never pass.
+  assert(currency_ != default<Bytes<32>>, "zero currency");
+  assert(first_reward_ > 0, "zero reward");
+  collection = disclose(collection_);
+  supply = disclose(supply_);
+  max_rest = disclose(max_rest_);
+  currency = disclose(currency_);
+  first_reward = disclose(first_reward_);
+}
+
+// ─── Staking ─────────────────────────────────────────────────────────────────────────────────
+
+// The holder of item `token` stakes it. `coin` is the item as it enters this contract: a NEW coin
+// of the item's colour with a fresh random nonce, which the holder's wallet pays for with the coin
+// it holds. It stays here until `unstake`. `since` is the stake's moment: this call passes only in
+// a block before it, and the item can be unstaked from it. `by` is the unshielded address noted as
+// the item's staker. The ticket goes to the coin key `ticket_to` (the holder's own) as a new coin
+// with the nonce `ticket_nonce`: fresh and random, because a guessable one would let anyone test
+// "did this ticket go to key K?".
+export circuit stake(token: Uint<32>, coin: ShieldedCoinInfo, since: Uint<64>,
+                     ticket_to: ZswapCoinPublicKey, ticket_nonce: Bytes<32>, by: Bytes<32>): [] {
+  const tok = disclose(token);
+  assert(tok < supply, "no such item");
+  const colour = item_colour(collection, tok);
+  const k = disclose(coin);
+  assert(k.color == colour, "wrong coin");
+  assert(k.value == 1, "wrong coin value");
+  assert(!staked.member(colour), "already staked");
+  // The item rests across a block boundary (see the top of this file). `unstake` asks the same
+  // question, blockTimeLt(since), and needs the answer this call must not get.
+  const moment = disclose(since);
+  assert(blockTimeLt(moment), "too late");
+  // ... and the moment cannot be named further ahead than max_rest: this block is not before
+  // since - max_rest. (A moment below max_rest is no real one: the subtraction refuses it.)
+  assert(blockTimeGte(moment - max_rest), "too far ahead");
+  const who = disclose(by);
+  assert(who != default<Bytes<32>>, "zero address");
+  // A ticket sent to the all-zero key is in no wallet: the item could never be unstaked.
+  const holder = disclose(ticket_to);
+  assert(holder.bytes != default<Bytes<32>>, "zero key");
+  receiveShielded(k);
+  staked_coins.insertCoin(colour, k, self_shielded());
+  staked.insert(colour, Stake { by: who, since: moment });
+  // One ticket for this stake, of a colour of its own.
+  mintShieldedToken(ticket_domain(colour, moment), 1, disclose(ticket_nonce),
+    left<ZswapCoinPublicKey, ContractAddress>(holder));
+  if (!first.member(colour)) {
+    first.insert(colour, Stake { by: who, since: moment });
+  }
+}
+
+// Sends the staked item of colour `colour_` to the coin key `to`, for its ticket. `ticket` is the
+// ticket as it enters this contract: a NEW coin of the colour of this stake's ticket, which the
+// caller's wallet pays for with the ticket it holds.
+export circuit unstake(colour_: Bytes<32>, ticket: ShieldedCoinInfo, to: ZswapCoinPublicKey): [] {
+  const colour = disclose(colour_);
+  assert(staked.member(colour), "not staked");
+  const moment = staked.lookup(colour).since;
+  assert(blockTimeGte(moment), "not yet");
+  const t = disclose(ticket);
+  assert(t.color == tokenType(ticket_domain(colour, moment), kernel.self()), "wrong ticket");
+  assert(t.value == 1, "wrong ticket value");
+  // An item sent to the all-zero key is in no wallet.
+  const dest = disclose(to);
+  assert(dest.bytes != default<Bytes<32>>, "zero key");
+  // The ticket is taken in and never sent on: it is used up.
+  receiveShielded(t);
+  sendShielded(staked_coins.lookup(colour), left<ZswapCoinPublicKey, ContractAddress>(dest), 1);
+  staked_coins.remove(colour);
+  staked.remove(colour);
+}
+
+// ─── The first-stake reward ──────────────────────────────────────────────────────────────────
+
+// Pays the first-stake reward of the item of colour `colour_`: `first_reward` of `currency`, from
+// WHOEVER CALLS, to the address that first staked the item. Once per item, whether the item is
+// staked now or not. The money comes in and goes out in this call: none of it rests here.
+export circuit reward(colour_: Bytes<32>): [] {
+  const colour = disclose(colour_);
+  assert(first.member(colour), "never staked");
+  assert(!rewarded.member(colour), "already rewarded");
+  rewarded.insert(colour);
+  receiveUnshielded(currency, first_reward as Uint<128>);
+  sendUnshielded(currency, first_reward as Uint<128>, user(first.lookup(colour).by));
+}
