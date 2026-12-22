@@ -31,8 +31,8 @@ to the collection's payout address.
   items that are listed and the staking contract holds the items that are staked, and nothing else.
 - **Roles are secrets, not addresses.** The ledger stores the hash of a secret for each role. A
   caller proves knowledge of the secret in zero knowledge; no circuit depends on who the caller is.
-- **Limits are in the code.** Fee, royalty and platform-share caps are constants that no key can
-  change.
+- **Limits are in the code.** Fee, royalty and platform-share caps are constants in the circuits:
+  no owner or admin key can change them.
 - **No witnesses.** Every input is a circuit argument and is constrained in the circuit.
 
 ## Contracts
@@ -54,7 +54,8 @@ schedule.
 - The platform's share of each mint price and the address it is paid to are set at deployment and
   cannot be changed afterwards. The share cannot exceed 10 %.
 - The supply can only shrink. Once a collection is frozen, its metadata hash and its records can
-  never change.
+  never change. Freezing covers the metadata only: prices, schedule and payout address stay the
+  owner's to change.
 - The mint is blind: the minter picks a token id, and every unrevealed item shows the same
   placeholder record.
 
@@ -89,23 +90,35 @@ reward: it is a public record of what is staked.
 
 - A stake and its unstake can never land in the same transaction or block, and every stake has a
   ticket of its own. The source file explains why both matter.
-- Nothing can be paused, closed or withdrawn.
+- No circuit can pause, close or withdraw anything.
 
 ## Trust model
 
-What each key can do, and what it cannot.
+There are two layers. The role keys below are what the circuits know. The contract maintenance
+authority, described after the table, stands above the circuits.
+
+What each role key can do, and what it cannot.
 
 | Key | Can | Cannot |
 | --- | --- | --- |
 | Drop owner | Change prices, schedule, allowlist, payout address and revealer at any time; write any item's record until the collection is frozen | Change the platform share or its address, raise the supply, or unfreeze a collection |
 | Drop revealer | Write the record of a minted item, once | Anything else |
 | Market admin | Pause listing and buying; change the fee rate (up to the cap) and currency for new listings, and the address fees are paid to; register collections and set royalties (up to the cap); cancel a public listing back to its seller | Take an item, change the price, fee or royalty of an existing listing, or redirect a seller's proceeds |
-| Staking | There is no key | |
+| Staking | There is no role key | |
 
-Midnight lets a contract be deployed with a contract maintenance authority, which can replace the
-contract's circuits. Where a deployment has one, its holder is the root of trust for whatever that
-contract holds: listed items in the market, staked items in the staking contract. Whether a
-deployment has a maintenance authority is visible in its on-chain state.
+**Contract maintenance authority.** Midnight lets a contract be deployed with a maintenance
+authority: a set of keys that can remove or replace the contract's circuits. A replaced circuit is
+not bound by anything above: not by the table, and not by the caps. Where a deployment has such an
+authority, its holder is the root of trust for that contract and for whatever it holds: listed
+items in the market, staked items in the staking contract.
+
+Midnight Station's own deployments of these contracts each have a maintenance authority of one
+key, held by Midnight Station. It is kept so that a faulty circuit can be repaired. Using it
+leaves a public trace: the authority's update counter in the contract's state rises with every
+change, and the changed circuit no longer matches this repository.
+
+Whether a deployment has a maintenance authority, and how often it was used, is visible in its
+on-chain state.
 
 ## Things to know
 
@@ -155,6 +168,9 @@ node scripts/verify-deployment.mjs market <contract address> --rpc <node rpc url
 The script reads the contract's state from a Midnight node, compares every circuit's verifier key
 with the local build, and prints one line per circuit. It only reads. The contract name is `drop`,
 `market`, `staking` or `legacy-drop`.
+
+A match shows which circuits the contract runs now. It does not show that they cannot be replaced:
+that depends on the contract's maintenance authority (see [Trust model](#trust-model)).
 
 ## Security
 
